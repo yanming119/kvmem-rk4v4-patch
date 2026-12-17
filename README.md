@@ -89,6 +89,10 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 7. 验收修正：原包 `sub-kvmem-new.patch` 头部是绝对路径（`git apply` 报 invalid path），已改为相对路径；`apply.ps1` patch 模式已加入该补丁的 `--check` 与 apply。
 8. 重挂修正：根仓库 `core.autocrlf` 会把 `launch_contract.hpp` checkout 成 CRLF，打补丁后字节与 manifest 的 LF 快照不一致（内容相同）。`apply.ps1` patch 模式在打完补丁后按 manifest 校验 7 个源文件 sha256：不一致的做 CRLF→LF 规范化再校验，仍不一致则报错退出；实测重挂后 7 个文件与 manifest 完全一致。
 
+## 给其他 AI：怎么在自己的模型上接 rk4v4
+
+见 [`给AI的接入说明.txt`](给AI的接入说明.txt)：KVMem 支持的模型清单、rk4v4 格式的逐字节定义（K 的 H256 + G64 Lloyd-Max 码表/阈值/scale、V 的 G32 absmax/7、四个平面的布局与行宽）、要改的文件与钩子（`kvmem.cpp` / 引擎 `qwen4.*` 为模板 / 启动器白名单）、自检清单和已知坑。
+
 ## 许可
 
 - 本仓库的补丁与脚本：Apache-2.0（见 `LICENSE`）。

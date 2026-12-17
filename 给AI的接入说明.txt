@@ -1,0 +1,144 @@
+RK4V4 补丁接入说明（写给其他 AI）
+====================================
+
+这个补丁给 KVMem 增加了一个 KV 缓存格式：rk4v4（K 4bit Lloyd-Max，V 4bit 有符号）。
+本补丁的参考实现是 PolyStrata 引擎的 qwen4exp 模型。KVMem 的 KV 格式是模型相关的：
+每个模型族有自己的一套注意力 kernel，rk4v4 要用在你的模型上，需要在那个引擎的
+kernel 里接上同样的四个钩子。照着本说明做即可，不需要改 KVMem 的核心。
+
+一、先明确范围：KVMem 支持的模型（PolyStrata 版）
+------------------------------------------------
+KVMem 的 PolyStrata 入口只认这 5 个架构（见 engine/src/poly/engine.cpp 里
+"KVMem requires qwen35moe, qwen4exp, gemma4, inkling2_loop or inkling2" 那段）：
+
+  qwen35moe（含 clover_moe）   Qwen3.5/3.6 MoE 族
+  qwen4exp                     Qwen4-35B-A3B（本补丁已实现）
+  gemma4                       Gemma 4
+  inkling2_loop                Inkling 2 循环版
+  inkling2                     Inkling 2
+
+KVMem 不支持的架构（lfm2moe、laguna、kolibri1、flint 等）不属于 KVMem 的范围，
+不接。KVMem 以后自己新增了模型，再按同样方法接。
+
+二、格式定义（照抄，不能改，改了就不互通）
+------------------------------------------
+K（key）每 token、每 head：
+  1) 先做 H256（Hadamard d256）旋转：256 维分成 32 个 lane 的 8 组，先 lane 维
+     butterfly（stride 1,2,4,8,16 的 shfl_xor 加/减），再组内 stride 1,2,4 的
+     butterfly，最后乘 2^-4（即 1/16）。见 qwen4.cu 的 rk4v4_h256()。
+  2) 每 G64（64 个旋转后的值）算 RMS = sqrt(Σx²/64)；
+     inv = 1/RMS（RMS=0 时 inv=0）。
+  3) |x*inv| 与 7 个阈值比较得到幅度级别 mag 0..7：
+     0.25825, 0.52245, 0.79960, 1.09930, 1.43715, 1.84355, 2.40080
+     index = (x<0 ? 8 : 0) | mag，即 4bit 有符号对称码。
+  4) 码表（index 的幅值 0..7 对应的 int8 码）：
+     6, 18, 31, 44, 58, 75, 96, 127
+  5) scale（每 G64 一个 fp16）= 最小二乘 Σ(x*c)/Σ(c*c)（c 为码表值）。
+  6) 打包：每个字节放 2 个 4bit index，低 nibble 是偶数维。
+  布局（小端、token-major）：
+     Kcode  [rows][n_kv][head_dim/2]        uint8
+     Kscale [rows][n_kv][head_dim/64]       fp16
+
+V（value）每 token、每 head：
+  每 G32：amax = max|x|；scale = fp16(amax/7)；q = round(clamp(x/scale,-7,7))，
+  scale=0 时 q=0；低 nibble 偶数维打包；解码为 (nibble ^ 8) - 8 再乘 scale。
+  布局：
+     Vcode  [rows][n_kv][head_dim/2]        uint8
+     Vscale [rows][n_kv][head_dim/32]       fp16
+
+每 token 每层字节（n_kv 是 KV head 数，dim 是 head_dim）：
+  Kcode = n_kv*dim/2
+  Kscale = n_kv*(dim/64)*2
+  Vcode = n_kv*dim/2
+  Vscale = n_kv*(dim/32)*2
+例：Qwen4（n_kv=2, dim=256）每 token 每层 256+16+256+32 = 560 字节。
+注意要求：head_dim 必须是 256 的倍数（H256），KV 组 stride 用 64；GQA 的
+n_kv 由模型给。
+
+三、需要动的文件（以 qwen4exp 的改法为模板）
+--------------------------------------------
+参考实现全在 snapshot/polystrata/engine/src/poly/ 下：
+
+1) kvmem.cpp（布局与平面注册）
+   - 加一个布局标签："polystrata-<arch>-native-rk4v4-v1"
+   - 注册 4 个平面：Key(key_codes)、KeyScale(key_scales)、
+     Value(value_codes)、ValueScale(value_scales)，
+     宽按上面的行字节数算（不是字节数 ×2，fp16 的 scale 自己 ×2）。
+   - 恢复/重绑路径同样四个平面，顺序一致。
+   - 参照：kvmem.cpp 顶部 kLayoutTagQwen4Rk4v4、第 133 行和 250 行附近的
+     rk4 分支。
+
+2) qwen4.hpp（结构）
+   - KvStage / CacheSlot 加 k_rk4, k_rk4s, v_rk4, v_rk4s 四个指针；
+     ring 模式还要对应的 pinned host mirror。
+   - 行宽 helper：rk4v4_kcode_row() 等（见 qwen4.hpp 327-330 行）。
+   - 声明 q4_rk4v4_store / q4_rk4v4_rotate_q / q4_attend_rk4v4 /
+     q4_qsa_attend_rk4v4 / q4_rk4v4_page_mass。
+
+3) qwen4.cu（kernel，核心工作）
+   - 拷编解码工具函数：rk4v4_code_int、rk4v4_mag_count、rk4v4_decode_k / v、
+     load_k8_rk4（float 版）、load_k8_rk4_i8（int8 版，给 dp4a 用）、
+     load_v1_rk4、rk4v4_h256。
+   - 写本模型的：store kernel（编码并写入四平面）、rotate_q kernel（对 Q 做
+     same H256）、dense attention（支持 batch 和 split-K 两版）、QSA/稀疏路径
+     或你模型的对应路径、page_mass（KVMem 打分）。
+   - 数学要点：Q 同样做 H256，再按 32 维分块量化成 int8（每块一个 fp16 scale
+     存 qs[head][dim/32]）；K 用码表 int8，QK 用 dp4a 点积，结果乘两块 scale：
+     K 的 G64 scale（每 64 维一个）和 Q 的 G32 scale（每 32 维一个）。
+   - 参考函数名和行号都在 qwen4.cu：store 2978 起、rotate_q 3046、
+     batch 3062 / split 3201、QSA split 3366 / QSA batch 3534、
+     page_mass 3670 起；host 封装 7458 起。
+
+4) qwen4.cpp（host 接线）
+   照现有 q8_0 路径接这几处：
+   - load_geometry：校验 head_dim==256、G 在 1..16。
+   - alloc_caches：rk4v4 只分配四个压缩平面（不分配 f16 keys/vals），
+     ring 模式加 pinned mirror。
+   - init_memory：把 KvmemPlane 的 key_codes/key_scales/value_codes/value_scales
+     指向四个平面；kvmem.cpp 的注册/rebind 顺序保持一致。
+   - attn_store / store_ring / start_kv_stage_dma / attn_stream_dense /
+     attn_stream_qsa / attn_run_stream / attn() 的分支。
+   - Q 的旋转要在 head_norm_rope 之后、attn_store 之前做。
+   - KVMem 的 q 捕获（memory_qpre_ → h_memory_queries_ / memory_output_q_）
+     保持未旋转的原始 q（raw 基），与 K 捕获的 raw memory_kpre_ 自洽；
+     只有实时注意力用旋转后的 q。
+   - 不支持的入口（graph/at 缺 room、attn_rows/rows/batch 等）直接 throws，
+     不要悄悄走错路径。
+
+5) 白名单（让启动器/参数认 rk4v4）
+   - kvmem/include/kvmem/launch_contract.hpp：
+     对应 architecture 的 model_kv_formats 数组加 "rk4v4"。
+   - engine.cpp：--kv rk4v4 的模型门禁从 qwen4exp 改成你支持的架构。
+   - main.cpp：CLI 解析和 usage（kKvTypeRk4v4Name、--kv rk4v4）。
+   - poly3 外壳（如果要用 release 包）：scripts/model_health.py 的 poly_kv 表
+     给对应架构加 rk4v4；ui/monitor/launcher.js 的 kvTypes() 加 rk4v4。
+
+四、自检（做完必须全部通过）
+----------------------------
+1. 编译：build.ps1（或 hip_build_win_rk4v4.bat）RC=0，无报错。
+2. 对拍：写个 CPU oracle（Python 也行）：按第二节公式编码随机/模型真实 K、V，
+   与 kernel 输出逐 byte、逐个 scale 比较一致（注意 fp16 舍入用 RNE）。
+3. 推理：短提示词（几十 token）不崩；needle 测试 3/3 命中（如 needle_test.py，
+   3 个暗号埋在 12%/50%/88% 位置）；长上下文（例如 50k、128k）不崩。
+4. 性能 A/B：同提示词分别跑 --kv rk4v4 和 --kv q8_0 比 prefill/decode。
+5. 回归：q8_0 / f16 行为不变；未支持入口仍报错。
+
+五、常见坑
+----------
+- split-K 循环里 nc=(max_keys+target-1)/target；max_keys 很小时 nc 一直是 1，
+  如果 while 里用 target<<=1 且没有 nc<2 的退出，会除零崩溃（0xC0000094）。
+  参考实现里拆分成 while(true) 的写法要确认有 nc<2 的 break。
+- be careful 不要顺手改到其他格式（nvfp4 等）的内核。
+- 在改大文件前先备份（cp qwen4.cu qwen4.cu.bak-...）；不要用 git checkout /
+  git restore 抹掉未提交的改动（这事发生过一次，改了一天多的源码被清空）。
+- fp16 的 scale 在 host 侧拼点积时要按 code 值乘，不是按指数/位模式当 float 用。
+
+六、本补丁里怎么找参照
+----------------------
+- snapshot/polystrata/engine/src/poly/qwen4.cu     rk4v4 kernel 参考实现
+- snapshot/polystrata/engine/src/poly/qwen4.cpp    host 接线参考
+- snapshot/polystrata/engine/src/poly/qwen4.hpp    结构/行宽参考
+- snapshot/polystrata/engine/src/poly/kvmem.cpp    布局/平面注册参考
+- snapshot/polystrata/engine/src/poly/engine.cpp   模型门禁
+- snapshot/root/kvmem/include/kvmem/launch_contract.hpp  能力表
+- patches/*.patch                                 完整 diff（可看每处改动）
