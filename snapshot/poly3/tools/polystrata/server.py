@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+"""Launch the pinned PolyStrata frontend with a separately built KVMem worker."""
+from __future__ import annotations
+
+import argparse
+import threading
+import json
+import math
+import os
+import re
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+from launcher.keep_bands import resolve_keep_bands, worker_supports_unified_keep
+from launcher.recall import LAYERWISE_RESOURCES, recall_args, require_recall_features, validate_recall
+from launcher.worker import probe_worker
+
+
+def default_vision_elastic_mib(mmproj: Path, vision_tokens: int) -> int:
+    """Compute a safe default elastic VRAM reservation (MiB) for GPU on-demand vision.
+
+    Measured strata-vision (Qwen4 mmproj-F16.gguf, 858 MiB) holds a flat 1,284 MiB at
+    1,024 image tokens (1,054 MiB weights/buffers + ~230 MiB CUDA context). PolyStrata's
+    reader_room formula estimates 1,536 MiB at 1,024 tokens and scales linearly to
+    3,674 MiB at 16,384 tokens (0 = unlimited). Using that curve alongside mmproj file
+    size + 640 MiB safety margin (64 MiB aligned) avoids the hardcoded 2,048 MiB floor
+    over-shrinking MoE expert caches on 6-8 GB GPUs while staying safe for larger
+    projectors or higher --vision-tokens limits.
+    """
+    limit = 16384 if vision_tokens <= 0 else min(max(vision_tokens, 1024), 16384)
+    tokens_need = 1536.0 + (limit - 1024) * (3674.0 - 1536.0) / (16384.0 - 1024.0)
+    try:
+        mmproj_mib = mmproj.stat().st_size / (1024.0 * 1024.0)
+    except OSError:
+        mmproj_mib = 0.0
+    size_need = mmproj_mib + 640.0
+    raw = math.ceil(max(1536.0, tokens_need, size_need))
+    return ((raw + 63) // 64) * 64
+
+
+def normalize_tokens(args, parser):
+    block = args.kvmem_block_tokens
+    changes = []
+    min_budget = 2 * block
+    if args.recall_strategy == 'layerwise':
+        for key, minimum in (('budget', min_budget), ('reserve', block)):
+            value = getattr(args, key)
+            if type(value) is not int or value < minimum or value > 2147483647 or value % block:
+                parser.error(f'Layerwise {key} requires an exact native block-aligned value >= {minimum}')
+    else:
+        for key, label, minimum in (('budget', 'Budget', min_budget), ('reserve', 'Reserve', block)):
+            requested = getattr(args, key)
+            if not minimum <= requested <= 2147483647:
+                parser.error(f'{label} must be between {minimum} and 2147483647')
+            effective = requested // block * block
+            if effective < minimum:
+                parser.error(f'{label} must retain at least {minimum} tokens after alignment')
+            setattr(args, key, effective)
+            if effective != requested:
+                changes.append(dict(parameter=label, requested=requested, effective=effective,
+                                    reason=f'alignment to {block} tokens'))
+    for key, label in (('sink', 'SinkTokens'), ('recent', 'RecentTokens')):
+        value = getattr(args, key)
+        if value is not None and (type(value) is not int or not 0 <= value <= 2147483647):
+            parser.error(f'{label} must be between 0 and 2147483647')
+    try:
+        bands = resolve_keep_bands(args.budget, block, args.sink, args.recent)
+    except ValueError as error:
+        parser.error(str(error))
+    for key, label, tok_key, src_key in (
+        ('sink', 'SinkTokens', 'sink_tokens', 'sink_source'),
+        ('recent', 'RecentTokens', 'recent_tokens', 'recent_source'),
+    ):
+        requested = getattr(args, key)
+        effective = bands[tok_key]
+        if bands[src_key] == 'explicit' and effective != requested:
+            changes.append(dict(parameter=label, requested=requested, effective=effective,
+                                reason=f'alignment to {block} tokens'))
+        setattr(args, key, effective)
+    args.sink_source = bands['sink_source']
+    args.recent_source = bands['recent_source']
+    if not 1 <= args.prefill <= 2147483647:
+        parser.error('Prefill must be positive and <= 2147483647')
+    if args.recall_strategy != 'layerwise' and args.prefill > args.reserve:
+        changes.append(dict(parameter='Prefill', requested=args.prefill, effective=args.reserve,
+                            reason='Reserve limit'))
+        args.prefill = args.reserve
+    for change in changes:
+        print(f"KVMEM_CONFIG {change['parameter']}: {change['requested']} -> {change['effective']} tokens ({change['reason']})", file=sys.stderr)
+    return changes
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("source", "worker", "model"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--tokenizer", type=Path, help="explicit same-model export; omitted: export this GGUF to the local model-specific cache")
+    parser.add_argument("--backend", choices=("cuda", "hip"), default="cuda")
+    parser.add_argument("--gpu", required=True, help="CUDA GPU UUID, or HIP device ordinal with --backend hip")
+    parser.add_argument("--log", type=Path)
+    parser.add_argument("--model-alias", default=None)
+    parser.add_argument("--chat-template-file", type=Path)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=18200)
+    parser.add_argument("--context", type=int, default=262144)
+    parser.add_argument("--budget", type=int, default=32768)
+    parser.add_argument("--kvmem-block-tokens", type=int, choices=(32, 64), default=32,
+                        help="KVMem block size in tokens; fixed for this worker (default: 32)")
+    parser.add_argument("--reserve", type=int, default=2048)
+    parser.add_argument("--host-mib", type=int)
+    parser.add_argument("--disk-path", type=Path)
+    parser.add_argument("--disk-mib", type=int, default=0)
+    parser.add_argument("--verify-transfers", action="store_true", help="verify restored native KV and recurrent state bytes")
+    parser.add_argument("--prefill", type=int, default=1024)
+    parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--thinking-mode", choices=("default", "on", "off"), default="default")
+    parser.add_argument("--thinking-budget", type=int)
+    parser.add_argument("--reasoning-effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"))
+    parser.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--sample-thinking", action=argparse.BooleanOptionalAction, default=True,
+                        help="sample attention feedback inside <think> for decode pressure eviction")
+    parser.add_argument("--reasoning-close-retry", action=argparse.BooleanOptionalAction, default=True,
+                        help="close thinking once and continue when a reply stops inside <think> with no answer")
+    parser.add_argument("--vram-reserve-mib", type=int, default=256)
+    def keep_tokens_arg(raw):
+        text = str(raw).strip().lower()
+        if text == "auto":
+            return 0
+        try:
+            return int(text, 10)
+        except ValueError as error:
+            raise argparse.ArgumentTypeError(f"invalid keep token count: {raw}") from error
+
+    parser.add_argument("--sink", type=keep_tokens_arg)
+    parser.add_argument("--recent", type=keep_tokens_arg)
+    parser.add_argument("--recall-strategy", choices=("legacy", "layerwise"), default="legacy")
+    parser.add_argument("--layerwise-mtp-history", choices=("upstream-global", "first-layer"))
+    parser.add_argument("--draft-method", choices=("none", "mtp", "dmtp", "guess"))
+    for key, (flag, default) in LAYERWISE_RESOURCES.items():
+        parser.add_argument(flag.replace('--kvmem-', '--'), type=int)
+    parser.add_argument("--score-agg", choices=("mean", "max"), default=None)
+    parser.add_argument("--query-scorer", choices=("page-softmax","meanq-cosine"), default="page-softmax")
+    parser.add_argument("--graph-alpha", type=float)
+    parser.add_argument("--query-max-tokens", type=int, default=512)
+    parser.add_argument("--replay-max-tokens", type=int, default=2048)
+    parser.add_argument("--kv-type", choices=("f16","q8_0","int8","int8k","fp8","rk4v4"), default="f16")
+    parser.add_argument("--lrfu", action="store_true")
+    parser.add_argument("--no-lrfu", action="store_true")
+    parser.add_argument("--history-reuse", action=argparse.BooleanOptionalAction, default=True, help="reuse identical managed conversation prefixes")
+    parser.add_argument("--retained-sessions", type=int, default=None, help="1..16 retained histories including the GPU owner; N>1 requires reuse")
+    parser.add_argument("--cache-min-tokens", type=int, default=0, help="Minimum complete restorable history to retain; 0 disables filtering")
+    parser.add_argument("--concurrency", type=int, choices=range(1, 9), default=1,
+                        help="1..8 active requests in one GPU worker; each slot owns B+R KV")
+    parser.add_argument("--draft-model", type=Path,
+                        help="matching external MTP GGUF (overrides embedded MTP on Qwen4/Qwen3.5 MoE), Inkling dSpark, or Gemma 4 assistant GGUF")
+    parser.add_argument("--dmtp-dir", type=str, default=None,
+                        help="Qwen4 DMTP safetensors directory (config.json + model.safetensors), or 'auto' for adjacent discovery with MTP-3 fallback")
+    parser.add_argument("--dmtp-weights", choices=("auto", "nvfp4", "q8", "bf16"), default="auto",
+                        help="DMTP weight format (default: auto = nvfp4 on sm_120+, q8 on sm_80/86/89 & HIP)")
+    parser.add_argument("--dmtp-full-window", type=str, default=None,
+                        help="DMTP layer-4 full-attention window cap: auto or non-negative integer")
+    parser.add_argument("--draft-screen", action="store_true",
+                        help="enable shared 2-bit shortlist draft LM head screening (+160 MiB VRAM)")
+    parser.add_argument("--leviathan", action="store_true",
+                        help="enable exact Leviathan rejection sampling for non-greedy speculative decode")
+    parser.add_argument("--mtp-drafts", type=int, choices=range(8), default=None,
+                        help="opt-in speculative draft tokens (1..3 for MTP, 1..7 for Qwen4 DMTP); external --draft-model overrides embedded MTP when provided")
+    parser.add_argument("--vision-worker", type=Path, help="strata-vision executable; requires --mmproj")
+    parser.add_argument("--mmproj", type=Path, help="matching multimodal projection GGUF; requires --vision-worker")
+    parser.add_argument("--vision-device", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument("--vision-elastic", action="store_true",
+                        help="on-demand GPU vision encoder with idle unload and expert-cache VRAM handoff (CUDA only)")
+    parser.add_argument("--vision-idle-s", type=float, default=None,
+                        help="idle seconds before unloading an elastic vision encoder (default: 120)")
+    parser.add_argument("--vision-elastic-mib", type=int, default=None,
+                        help="VRAM MiB kept free by expert cache before spawning elastic GPU vision encoder")
+    parser.add_argument("--vision-tokens", type=int, default=1024,
+                        help="maximum merged image tokens per image")
+    parser.add_argument("--vision-threads", type=int, default=max(1, (os.cpu_count() or 8) // 2))
+    parser.add_argument("--lrfu-lambda", type=float, default=0.5)
+    parser.add_argument("--lrfu-top-frac", type=float, default=0.9)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("worker_args", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.host_mib is None:
+        args.host_mib = 16384 if args.recall_strategy == 'layerwise' else 12288
+    dmtp_raw = (args.dmtp_dir or '').strip()
+    dmtp_auto = dmtp_raw.lower() == 'auto'
+    resolved_dmtp_dir = None
+    if dmtp_raw:
+        if dmtp_auto:
+            import model_health
+            if args.concurrency == 1:
+                resolved_dmtp_dir = model_health.find_adjacent_polystrata_dmtp_dir(args.model)
+            if resolved_dmtp_dir is None:
+                print(
+                    "KVMEM_DMTP fallback=mtp reason=no_local_dmtp_dir hint=Piggy12/Qwen4-35B-A3B-dmtp",
+                    file=sys.stderr,
+                )
+        else:
+            candidate = Path(dmtp_raw).resolve()
+            if not candidate.is_dir() or not (candidate / 'config.json').is_file():
+                parser.error('--dmtp-dir requires an existing DMTP directory containing config.json and model.safetensors')
+            has_sf = (candidate / 'model.safetensors').is_file() or any(
+                p.is_file() and p.suffix.lower() == '.safetensors' for p in candidate.iterdir()
+            )
+            if not has_sf:
+                parser.error('--dmtp-dir requires model.safetensors inside the DMTP directory')
+            resolved_dmtp_dir = candidate
+    if args.dmtp_full_window is not None:
+        fw = args.dmtp_full_window.strip().lower()
+        if fw != 'auto' and (not fw.isdigit()):
+            parser.error('--dmtp-full-window must be "auto" or a non-negative integer')
+    if args.draft_method == 'dmtp' and not dmtp_raw:
+        import model_health
+        resolved_dmtp_dir = model_health.find_adjacent_polystrata_dmtp_dir(args.model)
+        if resolved_dmtp_dir is None:
+            parser.error('--draft-method dmtp requires --dmtp-dir (or an adjacent local DMTP directory)')
+    dmtp_active = resolved_dmtp_dir is not None
+    if args.mtp_drafts is None:
+        if dmtp_active:
+            args.mtp_drafts = 7
+        elif dmtp_auto:
+            args.mtp_drafts = 3
+        elif args.draft_method == 'mtp':
+            args.mtp_drafts = 3
+        elif args.draft_method == 'guess':
+            args.mtp_drafts = 2
+        else:
+            args.mtp_drafts = 0
+    if dmtp_active:
+        if args.concurrency > 1:
+            parser.error('--dmtp-dir requires solo mode (--concurrency 1)')
+        if args.recall_strategy == 'layerwise':
+            parser.error('--dmtp-dir is not supported with layerwise recall')
+        if not 1 <= args.mtp_drafts <= 7:
+            parser.error('--dmtp-dir requires --mtp-drafts between 1 and 7')
+    elif dmtp_auto:
+        if args.mtp_drafts > 3:
+            args.mtp_drafts = 3
+    else:
+        if args.mtp_drafts > 3:
+            parser.error('--mtp-drafts > 3 requires Qwen4 --dmtp-dir (plain MTP supports 0..3)')
+    draft_method = args.draft_method or ('dmtp' if dmtp_active else ('mtp' if args.mtp_drafts else 'none'))
+    if dmtp_auto and not dmtp_active and draft_method == 'dmtp':
+        draft_method = 'mtp' if args.mtp_drafts else 'none'
+    if (draft_method == 'none') != (args.mtp_drafts == 0):
+        parser.error('draft method and physical draft count disagree')
+    vision_residency = 'cpu' if args.vision_device == 'cpu' else ('overlay' if args.vision_elastic else 'resident')
+    recall_parameters = dict(Backend='polystrata', RecallStrategy=args.recall_strategy,
+        Model=str(args.model), Gpu=args.gpu, Concurrency=args.concurrency,
+        SpeculativeMode=draft_method, DraftTokens=args.mtp_drafts, DraftPolicy='adaptive',
+        KvType=args.kv_type, BlockTokens=args.kvmem_block_tokens, Reserve=args.reserve,
+        Vision=bool(args.vision_worker), VisionResidency=vision_residency)
+    if args.draft_model: recall_parameters['DraftModel'] = str(args.draft_model)
+    if args.layerwise_mtp_history: recall_parameters['LayerwiseMtpHistory'] = args.layerwise_mtp_history
+    for key, (flag, default) in LAYERWISE_RESOURCES.items():
+        value = getattr(args, flag.removeprefix('--kvmem-').replace('-', '_'))
+        if value is not None: recall_parameters[key] = value
+    try: validate_recall(recall_parameters)
+    except ValueError as error: parser.error(str(error))
+    if args.thinking_budget is not None and not 0 <= args.thinking_budget <= 2147483647:
+        parser.error("thinking budget must be a nonnegative integer")
+    if (args.thinking_mode == "off" and args.reasoning_effort not in (None, "none")) or \
+            (args.thinking_mode == "on" and args.reasoning_effort == "none"):
+        parser.error("thinking mode conflicts with reasoning effort")
+    if args.retained_sessions is None:args.retained_sessions=max(4,args.concurrency+1)
+    if not 0 <= args.cache_min_tokens <= 2147483647:
+        parser.error("cache-min-tokens must be between 0 and 2147483647")
+    if not 0 <= args.disk_mib <= (1<<20) or bool(args.disk_path) != bool(args.disk_mib):
+        parser.error("SSD requires both --disk-path and positive --disk-mib")
+    if not 1 <= args.retained_sessions <= 16 or (args.retained_sessions > 1 and not args.history_reuse):
+        parser.error("retained sessions must be 1..16 and multiple histories require --history-reuse")
+    if bool(args.vision_worker) != bool(args.mmproj):
+        parser.error("vision requires both --vision-worker and --mmproj")
+    if args.vision_elastic:
+        if not args.vision_worker:
+            parser.error("--vision-elastic requires --vision-worker and --mmproj")
+        if args.vision_device != "gpu":
+            parser.error("--vision-elastic requires --vision-device gpu")
+        if args.backend == "hip":
+            parser.error("--vision-elastic is not supported with --backend hip")
+    if args.vision_elastic_mib is not None:
+        if not args.vision_elastic:
+            parser.error("--vision-elastic-mib requires --vision-elastic")
+        if not 256 <= args.vision_elastic_mib <= 32768:
+            parser.error("--vision-elastic-mib must be between 256 and 32768")
+    if args.vision_idle_s is not None:
+        if not args.vision_worker or (args.vision_device == "gpu" and not args.vision_elastic):
+            parser.error("--vision-idle-s requires CPU vision or --vision-elastic")
+        if not (math.isfinite(args.vision_idle_s) and 1 <= args.vision_idle_s <= 86400):
+            parser.error("--vision-idle-s must be between 1 and 86400 seconds")
+    if not 1 <= args.vision_tokens <= 16384 or not 1 <= args.vision_threads <= 1024:
+        parser.error("invalid vision token or thread limit")
+    block = args.kvmem_block_tokens
+    token_adjustments = normalize_tokens(args, parser)
+    checks = [
+        (2 * block <= args.budget <= 2147483647 and args.budget % block == 0, f"Budget must be at least {2 * block} and aligned to {block}"),
+        (block <= args.reserve <= 2147483647 and args.reserve % block == 0, f"Reserve must be >={block} and a multiple of {block}"),
+        (args.budget + args.reserve <= args.context <= 2147483647, "Context must be >= Budget + Reserve"),
+        (1 <= args.prefill <= (2147483647 if args.recall_strategy=='layerwise' else args.reserve), "Prefill exceeds its admitted limit"),
+        (0 <= args.max_tokens <= args.context, "MaxTokens must be 0 (unlimited) or positive and <= Context"),
+        (args.sink >= block and args.sink % block == 0, f"SinkTokens must be positive and a multiple of {block}"),
+        (args.recent >= block and args.recent % block == 0, f"RecentTokens must be positive and a multiple of {block}"),
+        (args.sink + args.recent <= args.budget, "SinkTokens + RecentTokens must be <= Budget"),
+        (1 <= args.host_mib <= (1 << 24), "HostMiB is outside the supported range"),
+        (1 <= args.port <= 65535, "Port must be 1..65535"),
+        (256 <= args.vram_reserve_mib <= 65536, "VramReserveMiB must be 256..65536; the worker enforces a 256 MiB minimum"),
+    ]
+    for valid, message in checks:
+        if not valid: parser.error(message)
+    if args.lrfu and args.no_lrfu:
+        parser.error("conflicting LRFU options")
+    if args.query_scorer=="meanq-cosine":
+        if args.score_agg is None: args.score_agg="max"
+        if args.graph_alpha is None: args.graph_alpha=0
+    else:
+        if args.score_agg is None: args.score_agg="mean"
+        if args.graph_alpha is None: args.graph_alpha=.2
+    if not (math.isfinite(args.graph_alpha) and 0<=args.graph_alpha<=1 and
+            1<=args.query_max_tokens<=8192 and 1<=args.replay_max_tokens<=65536):
+        parser.error("invalid bounded Query or graph settings")
+    if not (math.isfinite(args.lrfu_lambda) and 0 <= args.lrfu_lambda <= 1 and
+            math.isfinite(args.lrfu_top_frac) and 0 < args.lrfu_top_frac <= 1):
+        parser.error("invalid finite LRFU coefficients")
+    for name in ("source", "worker", "tokenizer", "model", "vision_worker", "mmproj"):
+        if getattr(args, name) is None:
+            continue
+        setattr(args, name, getattr(args, name).resolve())
+    from assets import frontend_root
+    args.source = frontend_root(args.source)
+    if not (args.source / "serve/server.py").is_file() or not (args.source / "serve/kvmem.py").is_file():
+        parser.error("--source must contain the prepared PolyStrata frontend")
+    if not args.worker.is_file() or not args.model.is_file():
+        parser.error("worker or model is missing")
+    automatic_tokenizer = args.tokenizer is None
+    if automatic_tokenizer:
+        from assets import tokenizer_path
+        try:
+            args.tokenizer = tokenizer_path(args.model, args.source, prepare=not args.dry_run)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    from assets import tokenizer_files
+    if not (automatic_tokenizer and args.dry_run) and not all((args.tokenizer / name).is_file() for name in tokenizer_files(args.tokenizer)):
+        parser.error("worker, model or same-GGUF exported tokenizer/template is missing")
+    if args.vision_worker and (not args.vision_worker.is_file() or not args.mmproj.is_file()):
+        parser.error("vision worker or mmproj is missing")
+    gpu_uuids = [args.gpu.strip()]
+    if args.backend == "cuda" and not re.fullmatch(r"GPU-[0-9a-fA-F-]{8,64}",gpu_uuids[0]):
+        parser.error("this integration requires one GPU UUID")
+    if args.backend == "hip" and (not re.fullmatch(r"[0-9]{1,10}", gpu_uuids[0]) or int(gpu_uuids[0]) > 2147483647):
+        parser.error("the HIP backend requires one non-negative device ordinal")
+    if args.backend == "hip":
+        print("KVMEM_EXPERIMENTAL: HIP integration has not been qualified on AMD hardware; "
+              "compile/link checks do not establish inference correctness.", file=sys.stderr)
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not os.environ.get("STRATA_API_KEY"):
+        parser.error("a non-loopback listener requires STRATA_API_KEY")
+    extra = args.worker_args[1:] if args.worker_args[:1] == ["--"] else args.worker_args
+    # The console's native options cover both processes. Only serve.server owns MCP.
+    frontend_args = []
+    if "--mcp-config" in extra:
+        index = extra.index("--mcp-config")
+        if extra.count("--mcp-config") != 1 or index + 1 == len(extra):
+            parser.error("--mcp-config requires exactly one configuration file")
+        path = Path(extra[index + 1])
+        if extra[index + 1].startswith("--") or not path.is_file():
+            parser.error("--mcp-config requires an existing configuration file")
+        frontend_args = ["--mcp-config", str(path.resolve())]
+        del extra[index:index + 2]
+    reserved = r"^--(kvmem-|model(?:=|$)|max-context(?:=|$)|prompt-batch(?:=|$)|window(?:=|$)|lookup(?:=|$)|draft-model(?:=|$)|dflash2(?:=|$)|dmtp(?:[-=]|$)|draft-screen(?:=|$)|leviathan(?:=|$)|basinkv|kv-sparse(?:=|$)|kv-resident(?:=|$)|prompt-cache|conversation-cache|batch(?:=|$)|slots(?:=|$)|kv(?:=|$)|layer-split|images|image-pad)"
+    if any(re.match(reserved, option) for option in extra):
+        parser.error("worker arguments may not override the wrapper's model, memory or M1 capability settings")
+    if args.mtp_drafts and "--no-draft" in extra:
+        parser.error("--no-draft conflicts with --mtp-drafts")
+    if not any(option == "--vram-reserve-mib" or option.startswith("--vram-reserve-mib=") for option in extra):
+        extra += ["--vram-reserve-mib", str(args.vram_reserve_mib)]
+    # Preserve the mapped-expert default used before poly.9. Its automatic RAM
+    # pool can reduce decode throughput; an explicit limit (or -2 for auto) wins.
+    if not any(re.match(r"^--ram-experts-mib(?:$|=|\s)", option) for option in extra):
+        extra += ["--ram-experts-mib", "-1"]
+    worker_args = ["--model", str(args.model), "--max-context", str(args.context),
+                   "--prompt-batch", str(args.prefill), "--window", str(1+args.mtp_drafts), "--lookup", "0",
+                   "--prompt-cache", "0", "--conversation-cache-mib", "0", "--conversation-cache-slots", "0",
+                   "--kvmem-budget", str(args.budget), "--kvmem-gen-reserve", str(args.reserve),
+                   "--kvmem-block-tokens", str(block),
+                   "--kvmem-host-mib", str(args.host_mib), "--kvmem-score-agg", args.score_agg,
+                   "--kvmem-query-scorer",args.query_scorer,"--kvmem-graph-alpha",str(args.graph_alpha),
+                   "--kvmem-query-max-tokens",str(args.query_max_tokens),
+                   "--kvmem-query-replay-max-tokens",str(args.replay_max_tokens),
+                   "--kv","fp16" if args.kv_type=="f16" else args.kv_type]
+    if args.sink_source == 'explicit':
+        worker_args += ["--kvmem-sink-tokens", str(args.sink)]
+    if args.recent_source == 'explicit':
+        worker_args += ["--kvmem-recent-tokens", str(args.recent)]
+    probed_caps = None
+    if args.recall_strategy == 'layerwise':
+        omitted = {'--kvmem-score-agg', '--kvmem-query-scorer', '--kvmem-graph-alpha',
+                   '--kvmem-query-max-tokens', '--kvmem-query-replay-max-tokens'}
+        filtered = []
+        index = 0
+        while index < len(worker_args):
+            if worker_args[index] in omitted:
+                index += 2
+            else:
+                filtered.append(worker_args[index]); index += 1
+        worker_args = filtered + recall_args(recall_parameters)
+        if any(re.match(r'^--(?:kvmem(?:$|-)|mtp|no-draft|draft-model|window|batch)', option) for option in extra):
+            parser.error('Use named layerwise settings; worker arguments cannot override the recall or draft owner')
+        if not args.dry_run:
+            try:
+                probed_caps = probe_worker(args.worker, 'polystrata')
+                require_recall_features(probed_caps, recall_parameters)
+            except ValueError as error:
+                parser.error(str(error))
+    if args.concurrency>1:
+        worker_args += ["--batch",str(args.concurrency)]
+    worker_args += ["--kvmem-mtp"] if args.mtp_drafts else ["--no-draft"]
+    if args.verify_transfers:
+        worker_args += ["--kvmem-verify-transfers"]
+    if args.draft_model:
+        if not args.mtp_drafts or not args.draft_model.is_file() or args.draft_model.suffix.lower() != '.gguf':
+            parser.error('--draft-model requires enabled MTP and an existing matching GGUF')
+        worker_args += ['--draft-model', str(args.draft_model.resolve())]
+    if dmtp_active:
+        worker_args += ['--dmtp', str(resolved_dmtp_dir)]
+        if args.dmtp_weights != 'auto':
+            worker_args += ['--dmtp-weights', args.dmtp_weights]
+        if args.dmtp_full_window is not None:
+            worker_args += ['--dmtp-full-window', args.dmtp_full_window.strip().lower()]
+    if args.draft_screen:
+        if not args.mtp_drafts:
+            parser.error('--draft-screen requires enabled MTP or DMTP')
+        worker_args += ['--draft-screen']
+    if args.leviathan:
+        if not args.mtp_drafts:
+            parser.error('--leviathan requires enabled MTP or DMTP')
+        worker_args += ['--leviathan']
+    if args.disk_path:
+        worker_args += ["--kvmem-disk-path",str(args.disk_path.resolve()),"--kvmem-disk-mib",str(args.disk_mib)]
+    if args.recall_strategy == 'layerwise':
+        pass
+    else:
+        if args.lrfu or (args.query_scorer=="meanq-cosine" and not args.no_lrfu):
+            worker_args += ["--kvmem-lrfu", "--kvmem-lrfu-lambda", str(args.lrfu_lambda),
+                            "--kvmem-lrfu-top-frac", str(args.lrfu_top_frac)]
+        else:
+            worker_args += ["--no-kvmem-lrfu"]
+        worker_args += ["--kvmem-sample-thinking"] if args.sample_thinking else ["--no-kvmem-sample-thinking"]
+    if args.history_reuse:
+        worker_args += ["--kvmem-history-reuse"]
+    if args.retained_sessions != 1:
+        worker_args += ["--kvmem-sessions", str(args.retained_sessions)]
+    if args.cache_min_tokens:
+        worker_args += ["--kvmem-cache-min-tokens", str(args.cache_min_tokens)]
+    model_arch = None
+    model_info = None
+    if args.model.is_file():
+        try:
+            import model_health
+            model_info = model_health.Inspection({'Backend': 'polystrata', 'Model': str(args.model)}, args.model.parent).gguf(args.model)
+            arch_val = model_info['metadata'].get('general.architecture')
+            model_arch = str(arch_val).lower() if arch_val else None
+        except Exception:
+            model_arch = None
+    is_homogeneous_mtp_arch = model_arch in ("qwen4exp", "qwen35moe", "clover_moe")
+    if is_homogeneous_mtp_arch and args.draft_model:
+        try:
+            import model_health
+            draft_info = model_health.Inspection({'Backend': 'polystrata', 'Model': str(args.draft_model)}, args.draft_model.parent).gguf(args.draft_model)
+        except Exception as error:
+            parser.error(f'invalid external MTP --draft-model GGUF: {error}')
+        ok_mtp, _src_layer, err = model_health.validate_polystrata_external_mtp(
+            model_arch, model_info['metadata'] if model_info else {}, draft_info,
+        )
+        if not ok_mtp:
+            parser.error(f'{err[2]} ({err[3]})')
+    if dmtp_active and model_arch is not None:
+        import model_health
+        has_mtp = bool(args.draft_model) or (
+            isinstance(model_info, dict)
+            and any(name.endswith('.nextn.eh_proj.weight') for name in (model_info.get('names') or ()))
+        )
+        ok_dmtp, _cfg, err = model_health.validate_polystrata_dmtp_dir(
+            model_arch, model_info['metadata'] if model_info else {}, resolved_dmtp_dir, has_mtp=has_mtp,
+        )
+        if not ok_dmtp:
+            parser.error(f'{err[2]} ({err[3]})')
+    needs_auto_keep = args.sink_source == 'auto' or args.recent_source == 'auto'
+    inkling_q8_probe = args.kv_type == "q8_0" and model_arch in ("inkling2_loop", "inkling2")
+    qwen4_probe = model_arch == "qwen4exp"
+    strict_probe = bool(args.cache_min_tokens or args.kv_type == "fp8" or inkling_q8_probe or qwen4_probe or args.draft_model or dmtp_active)
+    if not args.dry_run and (strict_probe or needs_auto_keep):
+        from launcher.worker import require_launch_features
+        try:
+            if probed_caps is not None:
+                capabilities = probed_caps
+            elif strict_probe:
+                capabilities = probe_worker(args.worker, 'polystrata')
+            else:
+                try:
+                    capabilities = probe_worker(args.worker, 'polystrata')
+                except ValueError:
+                    capabilities = {}
+            if strict_probe:
+                launch_params = {**recall_parameters, 'CacheMinTokens': args.cache_min_tokens}
+                if model_arch:
+                    launch_params['ModelArchitecture'] = model_arch
+                if dmtp_active:
+                    launch_params['DmtpDir'] = str(resolved_dmtp_dir)
+                require_launch_features(capabilities, launch_params)
+                if args.draft_model and is_homogeneous_mtp_arch:
+                    if capabilities.get('external_mtp_gguf') is not True:
+                        raise ValueError(f'This worker does not support external MTP GGUF override for {model_arch}; update the worker')
+                elif args.draft_model:
+                    if capabilities.get('inkling2_dspark') is not True:
+                        raise ValueError('This worker does not support KVMem Inkling dSpark')
+                    if (max(args.concurrency, args.retained_sessions) > 1 and
+                            capabilities.get('inkling2_dspark_batch') is not True):
+                        raise ValueError('Update the worker to use Inkling dSpark with multiple active or retained sessions')
+            if needs_auto_keep and not worker_supports_unified_keep(capabilities):
+                if args.sink_source == 'auto':
+                    worker_args += ["--kvmem-sink-tokens", str(args.sink)]
+                if args.recent_source == 'auto':
+                    worker_args += ["--kvmem-recent-tokens", str(args.recent)]
+        except ValueError as error:
+            parser.error(str(error))
+    worker_args += extra
+    indices = [0]
+    if args.backend == "hip":
+        indices = [int(gpu_uuids[0])]
+    elif not args.dry_run:
+        devices = subprocess.check_output(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"], text=True)
+        found = {row.split(",")[1].strip(): int(row.split(",")[0]) for row in devices.splitlines()}
+        if any(uuid not in found for uuid in gpu_uuids):
+            parser.error("one or more GPU UUIDs were not found")
+        indices = [found[uuid] for uuid in gpu_uuids]
+    default_aliases = {
+        "qwen4exp": "kvmem-polystrata-qwen4",
+        "gemma4": "kvmem-polystrata-gemma4",
+        "inkling2_loop": "kvmem-polystrata-inkling2",
+        "inkling2": "kvmem-polystrata-inkling2",
+        "qwen35moe": "kvmem-polystrata-qwen35",
+    }
+    model_alias = args.model_alias or default_aliases.get(model_arch or "", "kvmem-polystrata-qwen35")
+    config = {
+        "token_adjustments": token_adjustments,
+        "exe": str(args.worker), "args": worker_args, "cwd": str(args.source),
+        "tokenizer": str(args.tokenizer), "model_name": model_alias,
+        "backend": args.backend, "gpu": indices[0],
+        # Default STRATA_POLY_MIRROR=0 to prevent poly.13's full pinned cold-expert mirror
+        # from locking 10+ GiB of Windows WDDM Shared GPU Memory / non-pageable RAM on 32 GB
+        # hosts alongside KVMem's host cache; explicit STRATA_POLY_MIRROR=1 still opts in.
+        "env": {"KVMEM_POLY_STORAGE_METRICS": "1",
+                "KVMEM_POLY_SESSION_METRICS": "1",
+                "STRATA_FATTN": os.environ.get("STRATA_FATTN", "1"),
+                "STRATA_FDEC": os.environ.get("STRATA_FDEC", "1"),
+                "STRATA_POLY_MIRROR": os.environ.get("STRATA_POLY_MIRROR", "0")},
+        "warm_start": False, "kvmem_default_max_tokens": args.max_tokens or None,
+    }
+    if args.backend == "cuda":
+        config["env"]["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        config["kvmem_monitor_gpu_uuid"] = gpu_uuids[0]
+    if model_arch == "qwen4exp":
+        config["arch"] = "qwen4exp"
+    if args.log:
+        config["log"]=str(args.log.resolve())
+    effort = args.reasoning_effort
+    if args.thinking_mode == "off": effort = "none"
+    elif args.thinking_mode == "on" and effort is None: effort = "high" if model_arch == "qwen4exp" else "medium"
+    if effort in ("medium", "xhigh", "minimal", "max"):
+        arch = model_arch or ""
+        if arch == "qwen4exp":
+            if effort == "max":
+                effort = "xhigh"
+            elif effort == "medium":
+                effort = "high"
+            elif effort == "minimal":
+                effort = "low"
+        elif effort in ("xhigh", "minimal", "max") and arch not in ("inkling2_loop", "inkling2"):
+            effort = "high" if effort in ("xhigh", "max") else "low"
+    if effort is not None: config["reasoning_effort"] = effort
+    if args.thinking_budget is not None: config["reasoning_budget_tokens"] = args.thinking_budget
+    config["preserve_thinking"] = args.preserve_thinking
+    config["reasoning_close_retry"] = args.reasoning_close_retry
+    config["kvmem_mtp_policy"] = "native-adaptive" if args.mtp_drafts else "off"
+    config["kvmem_mtp_drafts_max"] = args.mtp_drafts
+    config["kvmem_dmtp"] = dmtp_active
+    if dmtp_active:
+        config["kvmem_dmtp_dir"] = str(resolved_dmtp_dir)
+        config["kvmem_dmtp_weights"] = args.dmtp_weights
+    config["client_reasoning_history"] = True
+    config["kvmem_console_only"] = True
+    config["kvmem_vram_reserve_mib"] = args.vram_reserve_mib
+    if args.chat_template_file:
+        config["kvmem_chat_template"]=str(args.chat_template_file.resolve())
+    if args.vision_worker:
+        vision_exe = args.vision_worker
+        vision_cpu_exe = None
+        if args.backend == "hip":
+            sibling_hip = vision_exe.with_name("strata-vision-hip" + vision_exe.suffix)
+            sibling_cpu = vision_exe.with_name("strata-vision" + vision_exe.suffix)
+            if args.vision_device == "gpu":
+                if vision_exe.stem.lower() == "strata-vision" and sibling_hip.is_file():
+                    vision_cpu_exe = vision_exe
+                    vision_exe = sibling_hip
+                elif vision_exe.stem.lower() == "strata-vision-hip" and sibling_cpu.is_file():
+                    vision_cpu_exe = sibling_cpu
+            elif vision_exe.stem.lower() == "strata-vision-hip" and sibling_cpu.is_file():
+                vision_exe = sibling_cpu
+        config["vision"] = {
+            "exe": str(vision_exe), "mmproj": str(args.mmproj), "model": str(args.model),
+            "gpu": args.vision_device == "gpu", "max_tokens": args.vision_tokens,
+            "threads": args.vision_threads,
+        }
+        if vision_cpu_exe is not None:
+            config["vision"]["cpu_exe"] = str(vision_cpu_exe)
+        if args.vision_device == "gpu":
+            config["vision"]["cuda_device"] = indices[0]
+            config["vision"]["elastic"] = bool(args.vision_elastic)
+            if args.vision_elastic:
+                config["vision"]["elastic_mib"] = (
+                    args.vision_elastic_mib
+                    if args.vision_elastic_mib is not None
+                    else default_vision_elastic_mib(args.mmproj, args.vision_tokens)
+                )
+        if args.vision_idle_s is not None:
+            config["vision"]["elastic_idle_s"] = args.vision_idle_s
+    if args.dry_run:
+        config["kvmem_batch_mtp"] = bool(args.draft_model and args.concurrency > 1)
+        config["tokenizer_preparation"] = "automatic_from_model_on_start" if automatic_tokenizer else "explicit_export"
+        print(json.dumps(config, ensure_ascii=False, indent=2))
+        return 0
+    if args.backend == "hip":
+        rocm_root = args.worker.parent / "rocm"
+        rocm_bin = rocm_root / "bin"
+        if rocm_bin.is_dir():
+            rocm_bin_str = str(rocm_bin)
+            current_path = os.environ.get("PATH", "")
+            path_parts = [p for p in current_path.split(os.pathsep) if p]
+            if not any(os.path.normcase(p) == os.path.normcase(rocm_bin_str) for p in path_parts):
+                os.environ["PATH"] = rocm_bin_str + (os.pathsep + current_path if current_path else "")
+            os.environ.setdefault("ROCM_PATH", str(rocm_root))
+            os.environ.setdefault("HIP_PATH", str(rocm_root))
+    sys.path.insert(0, str(args.source))
+    from serve import server
+    with tempfile.TemporaryDirectory(prefix="kvmem-polystrata-") as directory:
+        # Keep native counters available to the monitor even without an explicit log path.
+        if not args.log:
+            config['log'] = str(Path(directory) / 'native.log')
+        path = Path(directory) / "strata-kvmem.json"
+        path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+        sys.argv = ["polystrata-server", "--engine", "strata", "--config", str(path),
+                    "--host", args.host, "--port", str(args.port)] + frontend_args
+        # The native worker writes to its private log. Forward only its verified
+        # scoring contract so the supervising console can confirm the launch.
+        stop = threading.Event()
+        def relay_scoring():
+            seen = set()
+            while not stop.wait(.2):
+                try:
+                    with open(config['log'], encoding='utf-8', errors='replace') as stream:
+                        lines = stream.read(65536).splitlines(keepends=True)
+                except OSError:
+                    continue
+                for line in lines:
+                    marker = line.split(' ', 1)[0]
+                    recall_report = marker == 'INFO' and 'recall_strategy=layerwise' in line
+                    if line.endswith('\n') and (marker in {'KVMEM_SCORING', 'KVMEM_LIMITS', 'KVMEM_BLOCKS', 'KVMEM_KEEP', 'KVMEM_DSPARK_KV'} or recall_report) and marker not in seen:
+                        print(line.rstrip(), flush=True)
+                        seen.add(marker)
+                required = {'INFO', 'KVMEM_BLOCKS'} if args.recall_strategy == 'layerwise' else {'KVMEM_SCORING', 'KVMEM_LIMITS', 'KVMEM_BLOCKS'}
+                if required.issubset(seen):
+                    return
+        thread = threading.Thread(target=relay_scoring, daemon=True)
+        thread.start()
+        try:
+            return server.main()
+        finally:
+            stop.set()
+            thread.join(timeout=1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

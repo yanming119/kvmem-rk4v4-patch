@@ -1,0 +1,13 @@
+diff --git a/kvmem/include/kvmem/launch_contract.hpp b/kvmem/include/kvmem/launch_contract.hpp
+index 654edb29..91777333 100644
+--- a/kvmem/include/kvmem/launch_contract.hpp
++++ b/kvmem/include/kvmem/launch_contract.hpp
+@@ -24,7 +24,7 @@ inline std::string launch_capabilities(const char* backend, bool inkling2 = fals
+             if (inkling2_q8) models += ",\"q8_0\"";
+             models += "]";
+         }
+-        if (qwen4) models += ",\"qwen4exp\":[\"f16\",\"q8_0\"]";
++        if (qwen4) models += ",\"qwen4exp\":[\"f16\",\"q8_0\",\"rk4v4\"]";
+         models += "},";
+         if (inkling2 && inkling2_dspark) models += "\"inkling2_dspark\":true,";
+         if (inkling2 && inkling2_multi_session) models += "\"inkling2_multi_session\":true,";
